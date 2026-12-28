@@ -1,10 +1,10 @@
 # gpu-lab-bar
 
-macOS menu bar app (single Swift file, `Sources/main.swift`) showing the GPU servers: per-GPU temperature/utilization/power/memory/user, CPU temperatures, 5-minute averages and Slurm jobs.
+macOS menu bar app (single Swift file, `Sources/main.swift`) showing the GPU servers: per-GPU temperature/utilization/power/memory/user, CPU package temperature, 5-minute average load and power and Slurm jobs.
 
 - Meant to be **public** like the sibling tools: no server names, user names or e-mail addresses in files or history; commits use the GitHub noreply identity set in the repo's local git config.
 - Live copy: `~/Applications/GpuLabBar.app`, started by LaunchAgent `io.github.gpu-lab-bar`. Server list: `~/.config/gpu-lab-bar/hosts` (not in the repo), `alias [hot-limit]`; keep the limits in step with gpu-ntfy-monitor's `LIMIT`.
-- Every 15 s it sends one read-only script (`probe` in `main.swift`) to each server over ssh; connections are reused (ControlMaster, sockets in `~/.cache/gpu-lab-bar/`).
+- One long-running ssh session per server (`Feed`) runs a read-only loop (`probe` in `main.swift`): a reading every 1 s while the menu is open, 5 s while closed (`squeue` every 2 s / 10 s). The app switches the speed by writing `fast`/`slow` to the session; the loop exits when stdin closes. A silent session is dropped after 20 s and reconnected. The user wants it to look like a live terminal; do not go back to slow polling or to reading the monitor's log.
 - Job id of a GPU process: cgroup name, else `scontrol listpids` (some servers' cgroups do not carry it). A process with neither is shown as "outside Slurm".
 - 5-minute averages are kept in memory only, so they start over after a restart.
-- Change + test: edit, `./install.sh`, then `cat ~/.cache/gpu-lab-bar/last` (answers seen by the running app). `GpuLabBar --once` prints a fresh reading, `--render file.png` draws the menu content (screen capture permission is not granted, so check the menu that way).
+- Change + test: edit, `./install.sh`, then `cat ~/.cache/gpu-lab-bar/last` (latest values and reading counts of the running app). `GpuLabBar --once` prints a fresh reading, `--render file.png` draws the menu content (screen capture permission is not granted, so check the menu that way).

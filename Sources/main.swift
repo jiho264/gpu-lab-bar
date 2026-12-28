@@ -1,35 +1,67 @@
 import Cocoa
 
 // GPU server menu bar widget.
-// Every 15 s it runs one read-only shell script on each server over ssh (nvidia-smi, CPU temperatures
-// from sysfs, squeue) and shows GPUs, CPU temperatures, 5-minute averages and jobs.
+// It keeps one ssh session per server running a read-only shell loop (nvidia-smi, CPU temperatures
+// from sysfs, squeue) that reports every second while the menu is open, else every 5 s, and shows GPUs, CPU temperatures, 5-minute averages and jobs.
 // Servers come from ~/.config/gpu-lab-bar/hosts, one "ssh-alias [hot-limit-°C]" per line.
 
-let pollInterval: TimeInterval = 15
+/// A stream that has been silent this long is dropped and reconnected (the slow cycle is 5 s).
+let stallLimit: TimeInterval = 20
+let reconnectDelay: TimeInterval = 5
 let averageWindow: TimeInterval = 300
 
-/// Sent to each server on stdin of `bash -s`. Read-only; prints one tagged, "|"-separated record per line.
+/// Sent to each server on stdin of `bash -s`. Read-only; each cycle prints tagged, "|"-separated records and "END".
+/// The same stdin then carries commands: "fast" (every 1 s, jobs every 2 s) and "slow" (5 s, jobs 10 s).
+/// It exits when stdin closes, so nothing stays behind on the server after a disconnect.
 let probe = #"""
 export LC_ALL=C
-nvidia-smi --query-gpu=uuid,index,temperature.gpu,utilization.gpu,power.draw,memory.used,memory.total --format=csv,noheader,nounits | sed 's/, /|/g; s/^/G|/' || exit 1
-# pid -> job id from Slurm itself, for servers whose cgroup names do not carry it
-pids=$(command -v scontrol >/dev/null && scontrol listpids 2>/dev/null)
-nvidia-smi --query-compute-apps=gpu_uuid,pid --format=csv,noheader,nounits | while IFS=', ' read -r uuid pid; do
-  [ -n "$pid" ] || continue
-  read -r user secs < <(ps -o user:32=,etimes= -p "$pid")
-  job=$(grep -o 'job_[0-9]*' "/proc/$pid/cgroup" 2>/dev/null | head -n1)
-  job=${job#job_}
-  [ -n "$job" ] || job=$(awk -v p="$pid" '$1 == p { print $2; exit }' <<<"$pids")
-  echo "A|$uuid|$user|$secs|$job"
-done
-for h in /sys/class/hwmon/hwmon*; do
-  case $(cat "$h/name") in coretemp|k10temp|zenpower) ;; *) continue ;; esac
-  for f in "$h"/temp*_input; do
-    echo "C|$(cat "${f%_input}_label" 2>/dev/null)|$(cat "$f")"
+gpus() {
+  local out apps uuid pid user secs job h f
+  out=$(timeout 15 nvidia-smi --query-gpu=uuid,index,temperature.gpu,utilization.gpu,power.draw,memory.used,memory.total --format=csv,noheader,nounits </dev/null) || exit 1
+  sed 's/, /|/g; s/^/G|/' <<<"$out"
+  apps=$(timeout 15 nvidia-smi --query-compute-apps=gpu_uuid,pid --format=csv,noheader,nounits </dev/null)
+  while IFS=', ' read -r uuid pid; do
+    [ -n "$pid" ] || continue
+    read -r user secs < <(ps -o user:32=,etimes= -p "$pid")
+    job=$(grep -o 'job_[0-9]*' "/proc/$pid/cgroup" 2>/dev/null | head -n1)
+    job=${job#job_}
+    [ -n "$job" ] || job=$(awk -v p="$pid" '$1 == p { print $2; exit }' <<<"$pids")
+    echo "A|$uuid|$user|$secs|$job"
+  done <<<"$apps"
+  for h in /sys/class/hwmon/hwmon*; do
+    case $(<"$h/name") in coretemp|k10temp|zenpower) ;; *) continue ;; esac
+    for f in "$h"/temp*_input; do
+      case $(cat "${f%_input}_label" 2>/dev/null) in Package*|Tctl) echo "C|$(<"$f")" ;; esac
+    done
   done
-done
-command -v squeue >/dev/null && squeue -h -a -o 'J|%i|%u|%T|%M|%b|%j'
-echo END
+}
+live() {
+  local every=5 jobs_every=10 next_jobs=0 jobs= pids= cmd rc
+  while :; do
+    if ((SECONDS >= next_jobs)); then
+      next_jobs=$((SECONDS + jobs_every))
+      if command -v squeue >/dev/null; then
+        jobs=$(timeout 15 squeue -h -a -o 'J|%i|%u|%T|%M|%b|%j' </dev/null)
+        # pid -> job id from Slurm itself, for servers whose cgroup names do not carry it
+        pids=$(timeout 15 scontrol listpids </dev/null 2>/dev/null)
+      fi
+    fi
+    gpus
+    [ -z "$jobs" ] || printf '%s\n' "$jobs"
+    echo END || exit 0
+    [ "$1" = once ] && return
+    IFS= read -r -t "$every" cmd; rc=$?
+    if ((rc == 0)); then
+      case $cmd in
+        fast) every=1 jobs_every=2 next_jobs=0 ;;
+        slow) every=5 jobs_every=10 ;;
+      esac
+    elif ((rc <= 128)); then
+      return
+    fi
+  done
+}
+live "$1"; exit
 """#
 
 struct GPU { var uuid = "", index = 0, temp = 0.0, util = 0.0, power = 0.0, memUsed = 0.0, memTotal = 0.0 }
@@ -37,7 +69,7 @@ struct Proc { var uuid: String, user: String, seconds: Int, job: String }
 struct Job { var id: String, user: String, state: String, elapsed: String, gres: String, name: String }
 struct Snapshot {
     var gpus: [GPU] = [], procs: [Proc] = [], jobs: [Job] = []
-    var cpu: [(label: String, temp: Double)] = []
+    var cpu: [Double] = []   // package temperature, one per socket
 }
 
 struct Server {
@@ -64,7 +96,8 @@ struct Server {
         history.removeAll { now.timeIntervalSince($0.at) > averageWindow }
         guard let s else { failed = true; return }
         failed = false; last = s; lastOK = now
-        if !s.gpus.isEmpty {
+        // One sample per 5 s, so that the faster cycle while the menu is open does not weigh more.
+        if !s.gpus.isEmpty, history.last.map({ now.timeIntervalSince($0.at) >= 4.5 }) ?? true {
             history.append((now, s.gpus.map(\.util).reduce(0, +) / Double(s.gpus.count), s.gpus.map(\.power).reduce(0, +)))
         }
     }
@@ -93,8 +126,8 @@ func parse(_ text: String) -> Snapshot? {
                               power: Double(f[5]) ?? 0, memUsed: Double(f[6]) ?? 0, memTotal: Double(f[7]) ?? 0))
         case "A" where f.count >= 5:
             s.procs.append(Proc(uuid: f[1], user: f[2], seconds: Int(f[3]) ?? 0, job: f[4]))
-        case "C" where f.count >= 3:
-            if let m = Double(f[2]) { s.cpu.append((f[1], m / 1000)) }
+        case "C" where f.count >= 2:
+            if let m = Double(f[1]) { s.cpu.append(m / 1000) }
         case "J" where f.count >= 7:
             s.jobs.append(Job(id: f[1], user: f[2], state: f[3], elapsed: f[4], gres: f[5], name: f[6...].joined(separator: "|")))
         case "END": complete = true
@@ -104,17 +137,23 @@ func parse(_ text: String) -> Snapshot? {
     return complete && !s.gpus.isEmpty ? s : nil
 }
 
-/// Blocking; call off the main thread. nil = unreachable or incomplete answer.
-func fetch(_ host: String) -> Snapshot? {
+func ssh(_ host: String, _ command: [String]) -> Process {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+    // A connection of its own (no shared master), so that ending the process ends the session on the server.
     p.arguments = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
-                   "-o", "ControlMaster=auto", "-o", "ControlPath=\(cacheDir)/%C", "-o", "ControlPersist=60",
-                   "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", host, "bash", "-s"]
+                   "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes",
+                   host] + command
+    p.standardError = FileHandle.nullDevice
+    return p
+}
+
+/// One reading, for the CLI test modes. Blocking. nil = unreachable or incomplete answer.
+func fetch(_ host: String) -> Snapshot? {
+    let p = ssh(host, ["bash", "-s", "once"])
     let input = Pipe(), output = Pipe()
     p.standardInput = input
     p.standardOutput = output
-    p.standardError = FileHandle.nullDevice
     do { try p.run() } catch { return nil }
     let kill = DispatchWorkItem { p.terminate() }
     DispatchQueue.global().asyncAfter(deadline: .now() + 25, execute: kill)
@@ -126,18 +165,75 @@ func fetch(_ host: String) -> Snapshot? {
     return parse(String(decoding: data, as: UTF8.self))
 }
 
+/// The long-running session with one server. Used from the main thread only; reconnects by itself.
+final class Feed {
+    let host: String
+    private let onReading: (Snapshot?) -> Void   // nil = lost
+    private var process: Process?
+    private var input: FileHandle?
+    private var buffer = ""
+    private var lastHeard = Date()
+    private var fast = false
+
+    init(_ host: String, onReading: @escaping (Snapshot?) -> Void) {
+        self.host = host; self.onReading = onReading
+    }
+
+    func start() {
+        let p = ssh(host, ["bash", "-s"])
+        let inPipe = Pipe(), outPipe = Pipe()
+        p.standardInput = inPipe
+        p.standardOutput = outPipe
+        buffer = ""; lastHeard = Date()
+        outPipe.fileHandleForReading.readabilityHandler = { [weak self] h in
+            let data = h.availableData
+            if data.isEmpty { h.readabilityHandler = nil; return }
+            DispatchQueue.main.async { if self?.process === p { self?.receive(data) } }
+        }
+        p.terminationHandler = { [weak self] _ in DispatchQueue.main.async { self?.lost(p) } }
+        process = p
+        input = inPipe.fileHandleForWriting
+        do { try p.run() } catch { lost(p); return }
+        send(probe + "\n")   // the newline lets bash run the last line without waiting for more
+        if fast { send("fast\n") }
+    }
+
+    func setFast(_ on: Bool) {
+        fast = on
+        send(on ? "fast\n" : "slow\n")
+    }
+
+    func checkStall() {
+        if let p = process, p.isRunning, Date().timeIntervalSince(lastHeard) > stallLimit { p.terminate() }
+    }
+
+    private func send(_ s: String) { try? input?.write(contentsOf: Data(s.utf8)) }
+
+    private func receive(_ data: Data) {
+        buffer += String(decoding: data, as: UTF8.self)
+        while let end = buffer.range(of: "END\n") {
+            let frame = String(buffer[..<end.upperBound])
+            buffer.removeSubrange(..<end.upperBound)
+            lastHeard = Date()
+            if let s = parse(frame) { onReading(s) }
+        }
+    }
+
+    private func lost(_ p: Process) {
+        guard process === p else { return }
+        process = nil; input = nil
+        onReading(nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + reconnectDelay) { [weak self] in
+            if self?.process == nil { self?.start() }
+        }
+    }
+}
+
 // MARK: - Formatting
 
 func duration(_ seconds: Int) -> String {
     let m = seconds / 60
     return m >= 1440 ? "\(m / 1440)d \(m % 1440 / 60)h" : m >= 60 ? "\(m / 60)h \(String(format: "%02d", m % 60))m" : "\(m)m"
-}
-
-/// squeue's "3-03:01:35", "6:43:03" or "0:00" as seconds.
-func seconds(_ elapsed: String) -> Int {
-    let d = elapsed.split(separator: "-")
-    let days = d.count == 2 ? Int(d[0]) ?? 0 : 0
-    return days * 86400 + (d.last ?? "").split(separator: ":").reduce(0) { $0 * 60 + (Int($1) ?? 0) }
 }
 
 /// GPUs in a squeue gres string such as "gres/gpu:4" or "gres/gpu:rtx:2".
@@ -189,8 +285,12 @@ final class PanelView: NSView {
             let dot: NSColor = sv.failed ? .systemOrange : sv.hot ? .systemRed : sv.last == nil ? .tertiaryLabelColor : .systemGreen
             text("●", x, dot, mono(10))
             text(sv.name, x + 14, .labelColor, mono(12, .bold))
+            if let cpu = sv.last?.cpu, !cpu.isEmpty {
+                text("CPU " + cpu.map { "\(Int($0.rounded()))°C" }.joined(separator: " "), x + 82,
+                     sv.failed ? .tertiaryLabelColor : .labelColor, mono(10, .semibold))
+            }
             if let a = sv.average {
-                text("5m avg  util \(Int(a.util.rounded()))%  ·  \(Int(a.power.rounded())) W", right, .labelColor, mono(10, .semibold), rightAligned: true)
+                text("5m avg  load \(Int(a.util.rounded()))%  ·  \(Int(a.power.rounded())) W", right, .labelColor, mono(10, .semibold), rightAligned: true)
             }
             y += 17
             guard let s = sv.last else {
@@ -202,23 +302,6 @@ final class PanelView: NSView {
                 text("unreachable, values from \(f.string(from: sv.lastOK))", x + 14, .systemOrange); y += 14
             }
             let ink: NSColor = sv.failed ? .tertiaryLabelColor : .labelColor
-
-            // CPU: package temperature(s), then every core (Intel) or CCD (AMD), wrapped.
-            let packages = s.cpu.filter { $0.label.hasPrefix("Package") || $0.label == "Tctl" }
-            let parts = s.cpu.filter { $0.label.hasPrefix("Core") || $0.label.hasPrefix("Tccd") }
-            if !packages.isEmpty {
-                text("CPU " + packages.map { "\(Int($0.temp.rounded()))°C" }.joined(separator: " "), x + 14, ink, mono(10, .semibold))
-                let kind = parts.first?.label.hasPrefix("Tccd") == true ? "CCD" : "cores"
-                let values = parts.map { "\(Int($0.temp.rounded()))" }
-                let perLine = 18
-                for start in stride(from: 0, to: values.count, by: perLine) {
-                    text((start == 0 ? "\(kind) " : String(repeating: " ", count: kind.count + 1))
-                         + values[start..<min(start + perLine, values.count)].joined(separator: " "), x + 84, dim, mono(9))
-                    y += 12
-                }
-                if values.isEmpty { y += 12 }
-                y += 3
-            }
 
             for g in s.gpus {
                 let hot = sv.limit.map { g.temp >= $0 } ?? false
@@ -256,7 +339,7 @@ final class PanelView: NSView {
             for j in running {
                 text("▶ #\(j.id)", x + 14, ink, mono(10, .semibold))
                 text(clip(j.user, 10), x + 82, ink)
-                text(duration(seconds(j.elapsed)), x + 208, ink, mono(10, .semibold), rightAligned: true)
+                text(j.elapsed, x + 208, ink, mono(10, .semibold), rightAligned: true)
                 text(gpuCount(j.gres), x + 220, dim)
                 text(clip(j.state == "RUNNING" ? j.name : "\(j.state.lowercased()) \(j.name)", 20), x + 270, dim)
                 y += 14
@@ -274,7 +357,10 @@ final class PanelView: NSView {
                 text(clip("⋯ \(waiting.count) pending (\(by))", 60), x + 14, dim); y += 14
             }
         }
-        return y + 6
+        separator()
+        let f = DateFormatter(); f.dateFormat = "HH:mm:ss"
+        text("updated \(f.string(from: Date()))", right, .secondaryLabelColor, mono(9), rightAligned: true)
+        return y + 18
     }
 }
 
@@ -285,7 +371,7 @@ try? FileManager.default.createDirectory(atPath: cacheDir, withIntermediateDirec
 func summary(_ sv: Server) -> String {
     guard !sv.failed, let s = sv.last else { return "\(sv.name): unreachable" }
     return "\(sv.name): \(s.gpus.count) GPU \(s.gpus.map { "\(Int($0.temp))°C/\(Int($0.util))%" }.joined(separator: " ")), "
-        + "CPU \(s.cpu.count) sensors, \(s.jobs.count) jobs, \(s.procs.count) processes"
+        + "CPU \(s.cpu.map { "\(Int($0))°C" }.joined(separator: " ")), \(s.jobs.count) jobs, \(s.procs.count) processes"
 }
 
 let args = CommandLine.arguments
@@ -323,10 +409,12 @@ if args.contains("--once") || args.contains("--render") {
 final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     var servers = loadServers()
-    var busy = Set<String>()
-    var lastRound = Date.distantPast
+    var feeds: [Feed] = []
+    var menuOpen = false
+    var frames: [String: Int] = [:]
+    var lastLog = Date.distantPast
     let panel = PanelView()
-    var timer: Timer?
+    var watchdog: Timer?
 
     func applicationDidFinishLaunching(_ n: Notification) {
         let menu = NSMenu()
@@ -334,41 +422,43 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         content.view = panel
         menu.addItem(content)
         menu.addItem(.separator())
-        let r = NSMenuItem(title: "Refresh now", action: #selector(refresh), keyEquivalent: "r")
-        r.target = self
-        menu.addItem(r)
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         menu.delegate = self
         item.menu = menu
         redraw()
-        refresh()
-        timer = Timer(timeInterval: pollInterval, repeats: true) { [weak self] _ in self?.refresh() }
-        RunLoop.main.add(timer!, forMode: .common)   // keeps polling while the menu is open
+        feeds = servers.map { sv in Feed(sv.name) { [weak self] in self?.received(sv.name, $0) } }
+        feeds.forEach { $0.start() }
+        watchdog = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+            self?.feeds.forEach { $0.checkStall() }
+            self?.writeLog()
+        }
+        RunLoop.main.add(watchdog!, forMode: .common)   // keeps running while the menu is open
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        menuOpen = true
         redraw()
-        if Date().timeIntervalSince(lastRound) >= 5 { refresh() }
+        feeds.forEach { $0.setFast(true) }
     }
 
-    /// Each server is queried on its own thread, so a slow one does not hold the others back.
-    @objc func refresh() {
-        lastRound = Date()
-        for sv in servers where !busy.contains(sv.name) {
-            let name = sv.name
-            busy.insert(name)
-            DispatchQueue.global(qos: .utility).async {
-                let snapshot = fetch(name)
-                DispatchQueue.main.async { [self] in
-                    busy.remove(name)
-                    if let i = servers.firstIndex(where: { $0.name == name }) { servers[i].record(snapshot) }
-                    redraw()
-                    // Last answers, for checking the running copy from a shell.
-                    let log = "\(Date())\n" + servers.map(summary).joined(separator: "\n") + "\n"
-                    try? log.write(toFile: cacheDir + "/last", atomically: true, encoding: .utf8)
-                }
-            }
-        }
+    func menuDidClose(_ menu: NSMenu) {
+        menuOpen = false
+        feeds.forEach { $0.setFast(false) }
+    }
+
+    func received(_ name: String, _ snapshot: Snapshot?) {
+        guard let i = servers.firstIndex(where: { $0.name == name }) else { return }
+        servers[i].record(snapshot)
+        if snapshot != nil { frames[name, default: 0] += 1 }
+        redraw()
+    }
+
+    /// Last answers, for checking the running copy from a shell.
+    func writeLog() {
+        guard Date().timeIntervalSince(lastLog) >= 5 else { return }
+        lastLog = Date()
+        let log = "\(lastLog), menu \(menuOpen ? "open" : "closed")\n" + servers.map { "\(summary($0)), \(frames[$0.name] ?? 0) readings" }.joined(separator: "\n") + "\n"
+        try? log.write(toFile: cacheDir + "/last", atomically: true, encoding: .utf8)
     }
 
     /// Menu bar: "GPU busy/total" over the hottest GPU temperature.
@@ -392,10 +482,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         img.isTemplate = false
         item.button?.image = img
-        panel.update(servers)
+        if menuOpen || panel.servers.isEmpty { panel.update(servers) }
     }
 }
 
+signal(SIGPIPE, SIG_IGN)   // writing to a session that just ended must not kill the app
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let delegate = App()
