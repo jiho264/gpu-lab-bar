@@ -5,6 +5,8 @@ import Cocoa
 // from sysfs, squeue) that reports every second while the menu is open, else every 5 s, and shows GPUs, CPU temperatures, 5-minute averages and jobs.
 // Servers come from ~/.config/gpu-lab-bar/hosts, one "ssh-alias [hot-limit-°C]" per line.
 
+/// A server lost for this long turns red in the menu bar (shorter gaps are reconnects, e.g. after sleep).
+let downAfter: TimeInterval = 15
 /// A stream that has been silent this long is dropped and reconnected (the slow cycle is 5 s).
 let stallLimit: TimeInterval = 20
 let reconnectDelay: TimeInterval = 5
@@ -72,12 +74,15 @@ struct Snapshot {
     var cpu: [Double] = []   // package temperature, one per socket
 }
 
+enum State { case loading, idle, busy, bad }
+
 struct Server {
     let name: String
     let limit: Double?
     var last: Snapshot?
     var lastOK = Date.distantPast
     var failed = false
+    var failedSince: Date?
     var history: [(at: Date, util: Double, power: Double)] = []
 
     var average: (util: Double, power: Double)? {
@@ -91,11 +96,18 @@ struct Server {
         return g.allSatisfy { $0.temp >= limit }
     }
 
+    /// Menu bar colour of the name: bad = hot or lost, busy = a GPU process or load of 5 % or more.
+    var state: State {
+        if hot || failedSince.map({ Date().timeIntervalSince($0) >= downAfter }) == true { return .bad }
+        guard let s = last else { return .loading }
+        return !s.procs.isEmpty || s.gpus.contains { $0.util >= 5 } ? .busy : .idle
+    }
+
     mutating func record(_ s: Snapshot?) {
         let now = Date()
         history.removeAll { now.timeIntervalSince($0.at) > averageWindow }
-        guard let s else { failed = true; return }
-        failed = false; last = s; lastOK = now
+        guard let s else { failed = true; failedSince = failedSince ?? now; return }
+        failed = false; failedSince = nil; last = s; lastOK = now
         // One sample per 5 s, so that the faster cycle while the menu is open does not weigh more.
         if !s.gpus.isEmpty, history.last.map({ now.timeIntervalSince($0.at) >= 4.5 }) ?? true {
             history.append((now, s.gpus.map(\.util).reduce(0, +) / Double(s.gpus.count), s.gpus.map(\.power).reduce(0, +)))
@@ -364,21 +376,61 @@ final class PanelView: NSView {
     }
 }
 
-// MARK: - CLI test modes: `GpuLabBar --once` prints, `GpuLabBar --render file.png` draws the menu content
+// MARK: - Menu bar image
+
+/// Server names in two rows (the first half on top), each in the colour of its state.
+func barImage(_ servers: [Server]) -> NSImage {
+    let colors: [State: NSColor] = [.loading: .secondaryLabelColor, .idle: .systemBlue, .busy: .systemGreen, .bad: .systemRed]
+    func row(_ part: ArraySlice<Server>) -> NSAttributedString {
+        let line = NSMutableAttributedString()
+        for sv in part {
+            let gap = line.length > 0 ? " " : ""
+            line.append(NSAttributedString(string: gap + sv.name, attributes: [.font: mono(9.5, .bold), .foregroundColor: colors[sv.state]!]))
+        }
+        return line
+    }
+    let top = row(servers.prefix(servers.count / 2)), bottom = row(servers.dropFirst(servers.count / 2))
+    let width = ceil(max(top.size().width, bottom.size().width, 20)) + 4
+    let img = NSImage(size: NSSize(width: width, height: 22), flipped: false) { _ in
+        top.draw(at: NSPoint(x: (width - top.size().width) / 2, y: 11))
+        bottom.draw(at: NSPoint(x: (width - bottom.size().width) / 2, y: 0))
+        return true
+    }
+    img.isTemplate = false
+    return img
+}
+
+// MARK: - CLI test modes: `GpuLabBar --once` prints, `GpuLabBar --render file.png` draws the menu content,
+// `--render-bar file.png` the menu bar image (on light and dark)
 
 try? FileManager.default.createDirectory(atPath: cacheDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
 
 func summary(_ sv: Server) -> String {
     guard !sv.failed, let s = sv.last else { return "\(sv.name): unreachable" }
-    return "\(sv.name): \(s.gpus.count) GPU \(s.gpus.map { "\(Int($0.temp))°C/\(Int($0.util))%" }.joined(separator: " ")), "
+    return "\(sv.name) [\(sv.state)]: \(s.gpus.count) GPU \(s.gpus.map { "\(Int($0.temp))°C/\(Int($0.util))%" }.joined(separator: " ")), "
         + "CPU \(s.cpu.map { "\(Int($0))°C" }.joined(separator: " ")), \(s.jobs.count) jobs, \(s.procs.count) processes"
 }
 
 let args = CommandLine.arguments
-if args.contains("--once") || args.contains("--render") {
+if args.contains("--once") || args.contains("--render") || args.contains("--render-bar") {
     var servers = loadServers()
     for i in servers.indices { servers[i].record(fetch(servers[i].name)) }
-    if let i = args.firstIndex(of: "--render"), args.count > i + 1 {
+    if let i = args.firstIndex(of: "--render-bar"), args.count > i + 1 {
+        let bar = barImage(servers), w = bar.size.width + 12
+        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(w * 2) * 8, pixelsHigh: 24 * 8,
+                                   bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                   colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        rep.size = NSSize(width: w * 2, height: 24)
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        for (n, look) in [NSAppearance.Name.aqua, .darkAqua].enumerated() {
+            NSAppearance(named: look)!.performAsCurrentDrawingAppearance {
+                (n == 0 ? NSColor(white: 0.93, alpha: 1) : NSColor(white: 0.15, alpha: 1)).setFill()
+                NSRect(x: CGFloat(n) * w, y: 0, width: w, height: 24).fill()
+                bar.draw(in: NSRect(x: CGFloat(n) * w + 6, y: 1, width: bar.size.width, height: 22))
+            }
+        }
+        try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: args[i + 1]))
+    } else if let i = args.firstIndex(of: "--render"), args.count > i + 1 {
         NSApplication.shared.appearance = NSAppearance(named: .aqua)
         let v = PanelView()
         v.appearance = NSAppearance(named: .aqua)
@@ -430,6 +482,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         feeds.forEach { $0.start() }
         watchdog = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
             self?.feeds.forEach { $0.checkStall() }
+            self?.redraw()   // a lost server turns red after a while, with no new reading to trigger it
             self?.writeLog()
         }
         RunLoop.main.add(watchdog!, forMode: .common)   // keeps running while the menu is open
@@ -461,27 +514,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         try? log.write(toFile: cacheDir + "/last", atomically: true, encoding: .utf8)
     }
 
-    /// Menu bar: "GPU busy/total" over the hottest GPU temperature.
     func redraw() {
-        let live = servers.filter { !$0.failed }.compactMap(\.last)
-        let gpus = live.flatMap(\.gpus)
-        let used = live.reduce(0) { n, s in n + s.gpus.filter { g in g.util >= 5 || s.procs.contains { $0.uuid == g.uuid } }.count }
-        let down = servers.filter(\.failed).count
-        let hot = servers.contains(where: \.hot)
-        let top = NSAttributedString(string: gpus.isEmpty ? "GPU –" : "GPU \(used)/\(gpus.count)",
-                                     attributes: [.font: mono(11, .semibold), .foregroundColor: NSColor.labelColor])
-        var second = gpus.map(\.temp).max().map { "max \(Int($0))°C" } ?? "–"
-        if down > 0 { second = "⚠︎\(down) down" }
-        let bottom = NSAttributedString(string: second, attributes: [.font: mono(9, .semibold),
-                                        .foregroundColor: hot ? NSColor.systemRed : down > 0 ? .systemOrange : .labelColor])
-        let width = ceil(max(top.size().width, bottom.size().width)) + 4
-        let img = NSImage(size: NSSize(width: width, height: 22), flipped: false) { _ in
-            top.draw(at: NSPoint(x: 2, y: 10))
-            bottom.draw(at: NSPoint(x: width - 2 - bottom.size().width, y: 0.5))
-            return true
-        }
-        img.isTemplate = false
-        item.button?.image = img
+        item.button?.image = barImage(servers)
         if menuOpen || panel.servers.isEmpty { panel.update(servers) }
     }
 }
