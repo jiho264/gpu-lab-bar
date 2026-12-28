@@ -5,7 +5,7 @@ import Cocoa
 // from sysfs, squeue) that reports every second while the menu is open, else every 5 s, and shows GPUs, CPU temperatures, 5-minute averages and jobs.
 // Servers come from ~/.config/gpu-lab-bar/hosts, one "ssh-alias [hot-limit-°C]" per line.
 
-/// A server lost for this long turns red in the menu bar (shorter gaps are reconnects, e.g. after sleep).
+/// A server lost for this long changes colour in the menu bar (shorter gaps are reconnects, e.g. after sleep).
 let downAfter: TimeInterval = 15
 /// A stream that has been silent this long is dropped and reconnected (the slow cycle is 5 s).
 let stallLimit: TimeInterval = 20
@@ -74,7 +74,7 @@ struct Snapshot {
     var cpu: [Double] = []   // package temperature, one per socket
 }
 
-enum State { case loading, idle, busy, bad }
+enum State { case unknown, idle, busy, bad }
 
 struct Server {
     let name: String
@@ -83,6 +83,7 @@ struct Server {
     var lastOK = Date.distantPast
     var failed = false
     var failedSince: Date?
+    var broken = false   // ssh got in, but the GPU query failed
     var history: [(at: Date, util: Double, power: Double)] = []
 
     var average: (util: Double, power: Double)? {
@@ -96,17 +97,19 @@ struct Server {
         return g.allSatisfy { $0.temp >= limit }
     }
 
-    /// Menu bar colour of the name: bad = hot or lost, busy = a GPU process or load of 5 % or more.
+    /// Menu bar colour of the name. unknown = no ssh connection (or no answer yet), bad = hot or the GPU
+    /// query fails, busy = a GPU process or load of 5 % or more.
     var state: State {
-        if hot || failedSince.map({ Date().timeIntervalSince($0) >= downAfter }) == true { return .bad }
-        guard let s = last else { return .loading }
+        if failedSince.map({ Date().timeIntervalSince($0) >= downAfter }) == true { return broken ? .bad : .unknown }
+        if hot { return .bad }
+        guard let s = last else { return .unknown }
         return !s.procs.isEmpty || s.gpus.contains { $0.util >= 5 } ? .busy : .idle
     }
 
-    mutating func record(_ s: Snapshot?) {
+    mutating func record(_ s: Snapshot?, broken: Bool = false) {
         let now = Date()
         history.removeAll { now.timeIntervalSince($0.at) > averageWindow }
-        guard let s else { failed = true; failedSince = failedSince ?? now; return }
+        guard let s else { failed = true; failedSince = failedSince ?? now; self.broken = broken; return }
         failed = false; failedSince = nil; last = s; lastOK = now
         // One sample per 5 s, so that the faster cycle while the menu is open does not weigh more.
         if !s.gpus.isEmpty, history.last.map({ now.timeIntervalSince($0.at) >= 4.5 }) ?? true {
@@ -180,14 +183,14 @@ func fetch(_ host: String) -> Snapshot? {
 /// The long-running session with one server. Used from the main thread only; reconnects by itself.
 final class Feed {
     let host: String
-    private let onReading: (Snapshot?) -> Void   // nil = lost
+    private let onReading: (Snapshot?, Bool) -> Void   // nil = lost; true = the server answered but the query failed
     private var process: Process?
     private var input: FileHandle?
     private var buffer = ""
     private var lastHeard = Date()
     private var fast = false
 
-    init(_ host: String, onReading: @escaping (Snapshot?) -> Void) {
+    init(_ host: String, onReading: @escaping (Snapshot?, Bool) -> Void) {
         self.host = host; self.onReading = onReading
     }
 
@@ -205,7 +208,7 @@ final class Feed {
         p.terminationHandler = { [weak self] _ in DispatchQueue.main.async { self?.lost(p) } }
         process = p
         input = inPipe.fileHandleForWriting
-        do { try p.run() } catch { lost(p); return }
+        do { try p.run() } catch { process = nil; input = nil; onReading(nil, false); retry(); return }
         send(probe + "\n")   // the newline lets bash run the last line without waiting for more
         if fast { send("fast\n") }
     }
@@ -227,14 +230,21 @@ final class Feed {
             let frame = String(buffer[..<end.upperBound])
             buffer.removeSubrange(..<end.upperBound)
             lastHeard = Date()
-            if let s = parse(frame) { onReading(s) }
+            if let s = parse(frame) { onReading(s, false) }
         }
     }
 
     private func lost(_ p: Process) {
         guard process === p else { return }
         process = nil; input = nil
-        onReading(nil)
+        // ssh itself exits with 255; another non-zero code comes from the script on the server.
+        let remoteError = p.terminationReason == .exit
+            && p.terminationStatus != 0 && p.terminationStatus != 255
+        onReading(nil, remoteError)
+        retry()
+    }
+
+    private func retry() {
         DispatchQueue.main.asyncAfter(deadline: .now() + reconnectDelay) { [weak self] in
             if self?.process == nil { self?.start() }
         }
@@ -380,7 +390,7 @@ final class PanelView: NSView {
 
 /// Server names in two rows (the first half on top), each in the colour of its state.
 func barImage(_ servers: [Server]) -> NSImage {
-    let colors: [State: NSColor] = [.loading: .secondaryLabelColor, .idle: .systemBlue, .busy: .systemGreen, .bad: .systemRed]
+    let colors: [State: NSColor] = [.unknown: .systemGray, .idle: .white, .busy: .systemGreen, .bad: .systemRed]
     func row(_ part: ArraySlice<Server>) -> NSAttributedString {
         let line = NSMutableAttributedString()
         for sv in part {
@@ -478,7 +488,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         item.menu = menu
         redraw()
-        feeds = servers.map { sv in Feed(sv.name) { [weak self] in self?.received(sv.name, $0) } }
+        feeds = servers.map { sv in Feed(sv.name) { [weak self] in self?.received(sv.name, $0, broken: $1) } }
         feeds.forEach { $0.start() }
         watchdog = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
             self?.feeds.forEach { $0.checkStall() }
@@ -499,9 +509,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         feeds.forEach { $0.setFast(false) }
     }
 
-    func received(_ name: String, _ snapshot: Snapshot?) {
+    func received(_ name: String, _ snapshot: Snapshot?, broken: Bool) {
         guard let i = servers.firstIndex(where: { $0.name == name }) else { return }
-        servers[i].record(snapshot)
+        servers[i].record(snapshot, broken: broken)
         if snapshot != nil { frames[name, default: 0] += 1 }
         redraw()
     }
