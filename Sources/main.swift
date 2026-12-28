@@ -1,0 +1,403 @@
+import Cocoa
+
+// GPU server menu bar widget.
+// Every 15 s it runs one read-only shell script on each server over ssh (nvidia-smi, CPU temperatures
+// from sysfs, squeue) and shows GPUs, CPU temperatures, 5-minute averages and jobs.
+// Servers come from ~/.config/gpu-lab-bar/hosts, one "ssh-alias [hot-limit-°C]" per line.
+
+let pollInterval: TimeInterval = 15
+let averageWindow: TimeInterval = 300
+
+/// Sent to each server on stdin of `bash -s`. Read-only; prints one tagged, "|"-separated record per line.
+let probe = #"""
+export LC_ALL=C
+nvidia-smi --query-gpu=uuid,index,temperature.gpu,utilization.gpu,power.draw,memory.used,memory.total --format=csv,noheader,nounits | sed 's/, /|/g; s/^/G|/' || exit 1
+# pid -> job id from Slurm itself, for servers whose cgroup names do not carry it
+pids=$(command -v scontrol >/dev/null && scontrol listpids 2>/dev/null)
+nvidia-smi --query-compute-apps=gpu_uuid,pid --format=csv,noheader,nounits | while IFS=', ' read -r uuid pid; do
+  [ -n "$pid" ] || continue
+  read -r user secs < <(ps -o user:32=,etimes= -p "$pid")
+  job=$(grep -o 'job_[0-9]*' "/proc/$pid/cgroup" 2>/dev/null | head -n1)
+  job=${job#job_}
+  [ -n "$job" ] || job=$(awk -v p="$pid" '$1 == p { print $2; exit }' <<<"$pids")
+  echo "A|$uuid|$user|$secs|$job"
+done
+for h in /sys/class/hwmon/hwmon*; do
+  case $(cat "$h/name") in coretemp|k10temp|zenpower) ;; *) continue ;; esac
+  for f in "$h"/temp*_input; do
+    echo "C|$(cat "${f%_input}_label" 2>/dev/null)|$(cat "$f")"
+  done
+done
+command -v squeue >/dev/null && squeue -h -a -o 'J|%i|%u|%T|%M|%b|%j'
+echo END
+"""#
+
+struct GPU { var uuid = "", index = 0, temp = 0.0, util = 0.0, power = 0.0, memUsed = 0.0, memTotal = 0.0 }
+struct Proc { var uuid: String, user: String, seconds: Int, job: String }
+struct Job { var id: String, user: String, state: String, elapsed: String, gres: String, name: String }
+struct Snapshot {
+    var gpus: [GPU] = [], procs: [Proc] = [], jobs: [Job] = []
+    var cpu: [(label: String, temp: Double)] = []
+}
+
+struct Server {
+    let name: String
+    let limit: Double?
+    var last: Snapshot?
+    var lastOK = Date.distantPast
+    var failed = false
+    var history: [(at: Date, util: Double, power: Double)] = []
+
+    var average: (util: Double, power: Double)? {
+        guard !history.isEmpty else { return nil }
+        let n = Double(history.count)
+        return (history.map(\.util).reduce(0, +) / n, history.map(\.power).reduce(0, +) / n)
+    }
+    /// Same rule as gpu-ntfy-monitor: hot when every GPU is at or above the server's limit.
+    var hot: Bool {
+        guard !failed, let limit, let g = last?.gpus, !g.isEmpty else { return false }
+        return g.allSatisfy { $0.temp >= limit }
+    }
+
+    mutating func record(_ s: Snapshot?) {
+        let now = Date()
+        history.removeAll { now.timeIntervalSince($0.at) > averageWindow }
+        guard let s else { failed = true; return }
+        failed = false; last = s; lastOK = now
+        if !s.gpus.isEmpty {
+            history.append((now, s.gpus.map(\.util).reduce(0, +) / Double(s.gpus.count), s.gpus.map(\.power).reduce(0, +)))
+        }
+    }
+}
+
+let home = NSHomeDirectory()
+let cacheDir = home + "/.cache/gpu-lab-bar"
+let hostsFile = home + "/.config/gpu-lab-bar/hosts"
+
+func loadServers() -> [Server] {
+    let text = (try? String(contentsOfFile: hostsFile, encoding: .utf8)) ?? ""
+    return text.split(separator: "\n").compactMap { line in
+        let f = line.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard let name = f.first, !name.hasPrefix("#"), !name.hasPrefix("-") else { return nil }
+        return Server(name: name, limit: f.count > 1 ? Double(f[1]) : nil)
+    }
+}
+
+func parse(_ text: String) -> Snapshot? {
+    var s = Snapshot(), complete = false
+    for line in text.split(separator: "\n") {
+        let f = line.split(separator: "|", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
+        switch f[0] {
+        case "G" where f.count >= 8:
+            s.gpus.append(GPU(uuid: f[1], index: Int(f[2]) ?? 0, temp: Double(f[3]) ?? 0, util: Double(f[4]) ?? 0,
+                              power: Double(f[5]) ?? 0, memUsed: Double(f[6]) ?? 0, memTotal: Double(f[7]) ?? 0))
+        case "A" where f.count >= 5:
+            s.procs.append(Proc(uuid: f[1], user: f[2], seconds: Int(f[3]) ?? 0, job: f[4]))
+        case "C" where f.count >= 3:
+            if let m = Double(f[2]) { s.cpu.append((f[1], m / 1000)) }
+        case "J" where f.count >= 7:
+            s.jobs.append(Job(id: f[1], user: f[2], state: f[3], elapsed: f[4], gres: f[5], name: f[6...].joined(separator: "|")))
+        case "END": complete = true
+        default: break
+        }
+    }
+    return complete && !s.gpus.isEmpty ? s : nil
+}
+
+/// Blocking; call off the main thread. nil = unreachable or incomplete answer.
+func fetch(_ host: String) -> Snapshot? {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+    p.arguments = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
+                   "-o", "ControlMaster=auto", "-o", "ControlPath=\(cacheDir)/%C", "-o", "ControlPersist=60",
+                   "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", host, "bash", "-s"]
+    let input = Pipe(), output = Pipe()
+    p.standardInput = input
+    p.standardOutput = output
+    p.standardError = FileHandle.nullDevice
+    do { try p.run() } catch { return nil }
+    let kill = DispatchWorkItem { p.terminate() }
+    DispatchQueue.global().asyncAfter(deadline: .now() + 25, execute: kill)
+    try? input.fileHandleForWriting.write(contentsOf: Data(probe.utf8))
+    try? input.fileHandleForWriting.close()
+    let data = output.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    kill.cancel()
+    return parse(String(decoding: data, as: UTF8.self))
+}
+
+// MARK: - Formatting
+
+func duration(_ seconds: Int) -> String {
+    let m = seconds / 60
+    return m >= 1440 ? "\(m / 1440)d \(m % 1440 / 60)h" : m >= 60 ? "\(m / 60)h \(String(format: "%02d", m % 60))m" : "\(m)m"
+}
+
+/// squeue's "3-03:01:35", "6:43:03" or "0:00" as seconds.
+func seconds(_ elapsed: String) -> Int {
+    let d = elapsed.split(separator: "-")
+    let days = d.count == 2 ? Int(d[0]) ?? 0 : 0
+    return days * 86400 + (d.last ?? "").split(separator: ":").reduce(0) { $0 * 60 + (Int($1) ?? 0) }
+}
+
+/// GPUs in a squeue gres string such as "gres/gpu:4" or "gres/gpu:rtx:2".
+func gpuCount(_ gres: String) -> String {
+    guard gres.contains("gpu") else { return "" }
+    return (gres.split(separator: ":").last.flatMap { Int($0.prefix(while: \.isNumber)) }).map { "\($0) GPU" } ?? ""
+}
+
+func clip(_ s: String, _ n: Int) -> String { s.count > n ? String(s.prefix(n - 1)) + "…" : s }
+
+func mono(_ size: CGFloat, _ weight: NSFont.Weight = .regular) -> NSFont { .monospacedSystemFont(ofSize: size, weight: weight) }
+
+// MARK: - Menu content
+
+final class PanelView: NSView {
+    static let width: CGFloat = 450
+    var servers: [Server] = []
+    override var isFlipped: Bool { true }
+
+    func update(_ s: [Server]) {
+        servers = s
+        setFrameSize(NSSize(width: Self.width, height: layout(draw: false)))
+        needsDisplay = true
+    }
+
+    override func draw(_ dirty: NSRect) { _ = layout(draw: true) }
+
+    /// One pass for both measuring and drawing, so the two cannot disagree. Returns the height.
+    private func layout(draw: Bool) -> CGFloat {
+        var y: CGFloat = 6
+        let x: CGFloat = 14, right = Self.width - 14
+        func text(_ s: String, _ atX: CGFloat, _ color: NSColor = .labelColor, _ font: NSFont = mono(10), rightAligned: Bool = false) {
+            guard draw else { return }
+            let a = NSAttributedString(string: s, attributes: [.font: font, .foregroundColor: color])
+            a.draw(at: NSPoint(x: rightAligned ? atX - a.size().width : atX, y: y))
+        }
+        func separator() {
+            y += 4
+            if draw { NSColor.separatorColor.setFill(); NSRect(x: x, y: y, width: right - x, height: 1).fill() }
+            y += 6
+        }
+
+        if servers.isEmpty {
+            text("No servers: list them in ~/.config/gpu-lab-bar/hosts", x); return 30
+        }
+        for (i, sv) in servers.enumerated() {
+            if i > 0 { separator() }
+            let dim: NSColor = .secondaryLabelColor
+            let dot: NSColor = sv.failed ? .systemOrange : sv.hot ? .systemRed : sv.last == nil ? .tertiaryLabelColor : .systemGreen
+            text("●", x, dot, mono(10))
+            text(sv.name, x + 14, .labelColor, mono(12, .bold))
+            if let a = sv.average {
+                text("5m avg  util \(Int(a.util.rounded()))%  ·  \(Int(a.power.rounded())) W", right, .labelColor, mono(10, .semibold), rightAligned: true)
+            }
+            y += 17
+            guard let s = sv.last else {
+                text(sv.failed ? "unreachable" : "loading…", x + 14, sv.failed ? .systemOrange : dim); y += 14
+                continue
+            }
+            if sv.failed {
+                let f = DateFormatter(); f.dateFormat = "HH:mm"
+                text("unreachable, values from \(f.string(from: sv.lastOK))", x + 14, .systemOrange); y += 14
+            }
+            let ink: NSColor = sv.failed ? .tertiaryLabelColor : .labelColor
+
+            // CPU: package temperature(s), then every core (Intel) or CCD (AMD), wrapped.
+            let packages = s.cpu.filter { $0.label.hasPrefix("Package") || $0.label == "Tctl" }
+            let parts = s.cpu.filter { $0.label.hasPrefix("Core") || $0.label.hasPrefix("Tccd") }
+            if !packages.isEmpty {
+                text("CPU " + packages.map { "\(Int($0.temp.rounded()))°C" }.joined(separator: " "), x + 14, ink, mono(10, .semibold))
+                let kind = parts.first?.label.hasPrefix("Tccd") == true ? "CCD" : "cores"
+                let values = parts.map { "\(Int($0.temp.rounded()))" }
+                let perLine = 18
+                for start in stride(from: 0, to: values.count, by: perLine) {
+                    text((start == 0 ? "\(kind) " : String(repeating: " ", count: kind.count + 1))
+                         + values[start..<min(start + perLine, values.count)].joined(separator: " "), x + 84, dim, mono(9))
+                    y += 12
+                }
+                if values.isEmpty { y += 12 }
+                y += 3
+            }
+
+            for g in s.gpus {
+                let hot = sv.limit.map { g.temp >= $0 } ?? false
+                text("GPU\(g.index)", x + 14, dim)
+                text("\(Int(g.temp))°C", x + 82, hot ? .systemRed : ink, mono(10, .semibold), rightAligned: true)
+                if draw {
+                    let bar = NSRect(x: x + 90, y: y + 3, width: 60, height: 7)
+                    NSColor.labelColor.withAlphaComponent(0.15).setFill()
+                    NSBezierPath(roundedRect: bar, xRadius: 3, yRadius: 3).fill()
+                    if g.util > 0 {
+                        var f = bar; f.size.width = max(bar.width * min(g.util, 100) / 100, 6)
+                        (sv.failed ? NSColor.tertiaryLabelColor : .systemBlue).setFill()
+                        NSBezierPath(roundedRect: f, xRadius: 3, yRadius: 3).fill()
+                    }
+                }
+                text("\(Int(g.util))%", x + 184, ink, rightAligned: true)
+                text("\(Int(g.power.rounded()))W", x + 224, ink, rightAligned: true)
+                text(String(format: "%.0f/%.0fG", g.memUsed / 1024, g.memTotal / 1024), x + 284, dim, rightAligned: true)
+                let procs = s.procs.filter { $0.uuid == g.uuid }
+                if let p = procs.max(by: { $0.seconds < $1.seconds }) {
+                    let owner = p.job.isEmpty ? "no job" : "#\(p.job)"
+                    let more = Set(procs.map(\.user)).count > 1 ? "+" : ""
+                    text(clip("\(p.user)\(more) \(owner)", 21), x + 294, ink)
+                } else {
+                    text("idle", x + 294, .tertiaryLabelColor)
+                }
+                y += 14
+            }
+
+            // Jobs: running ones one per line; processes outside Slurm too; waiting ones only counted.
+            let running = s.jobs.filter { $0.state != "PENDING" }
+            var outside: [String: Int] = [:]
+            for p in s.procs where p.job.isEmpty { outside[p.user] = max(outside[p.user] ?? 0, p.seconds) }
+            if !running.isEmpty || !outside.isEmpty { y += 3 }
+            for j in running {
+                text("▶ #\(j.id)", x + 14, ink, mono(10, .semibold))
+                text(clip(j.user, 10), x + 82, ink)
+                text(duration(seconds(j.elapsed)), x + 208, ink, mono(10, .semibold), rightAligned: true)
+                text(gpuCount(j.gres), x + 220, dim)
+                text(clip(j.state == "RUNNING" ? j.name : "\(j.state.lowercased()) \(j.name)", 20), x + 270, dim)
+                y += 14
+            }
+            for (user, secs) in outside.sorted(by: { $0.key < $1.key }) {
+                text("▶ no job", x + 14, ink, mono(10, .semibold))
+                text(clip(user, 10), x + 82, ink)
+                text(duration(secs), x + 208, ink, mono(10, .semibold), rightAligned: true)
+                text("outside Slurm", x + 220, dim)
+                y += 14
+            }
+            let waiting = s.jobs.filter { $0.state == "PENDING" }
+            if !waiting.isEmpty {
+                let by = Dictionary(grouping: waiting, by: \.user).map { "\($0.key) \($0.value.count)" }.sorted().joined(separator: ", ")
+                text(clip("⋯ \(waiting.count) pending (\(by))", 60), x + 14, dim); y += 14
+            }
+        }
+        return y + 6
+    }
+}
+
+// MARK: - CLI test modes: `GpuLabBar --once` prints, `GpuLabBar --render file.png` draws the menu content
+
+try? FileManager.default.createDirectory(atPath: cacheDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+func summary(_ sv: Server) -> String {
+    guard !sv.failed, let s = sv.last else { return "\(sv.name): unreachable" }
+    return "\(sv.name): \(s.gpus.count) GPU \(s.gpus.map { "\(Int($0.temp))°C/\(Int($0.util))%" }.joined(separator: " ")), "
+        + "CPU \(s.cpu.count) sensors, \(s.jobs.count) jobs, \(s.procs.count) processes"
+}
+
+let args = CommandLine.arguments
+if args.contains("--once") || args.contains("--render") {
+    var servers = loadServers()
+    for i in servers.indices { servers[i].record(fetch(servers[i].name)) }
+    if let i = args.firstIndex(of: "--render"), args.count > i + 1 {
+        NSApplication.shared.appearance = NSAppearance(named: .aqua)
+        let v = PanelView()
+        v.appearance = NSAppearance(named: .aqua)
+        v.update(servers)
+        let scale = 2
+        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(v.bounds.width) * scale, pixelsHigh: Int(v.bounds.height) * scale,
+                                   bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                   colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        rep.size = v.bounds.size
+        NSAppearance(named: .aqua)!.performAsCurrentDrawingAppearance {
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            let flipped = NSGraphicsContext(cgContext: NSGraphicsContext.current!.cgContext, flipped: true)
+            flipped.cgContext.translateBy(x: 0, y: v.bounds.height)
+            flipped.cgContext.scaleBy(x: 1, y: -1)
+            NSGraphicsContext.current = flipped
+            NSColor.white.setFill(); v.bounds.fill()
+            v.draw(v.bounds)
+        }
+        try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: args[i + 1]))
+    } else {
+        servers.forEach { print(summary($0)) }
+    }
+    exit(0)
+}
+
+// MARK: - Menu bar app
+
+final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    var servers = loadServers()
+    var busy = Set<String>()
+    var lastRound = Date.distantPast
+    let panel = PanelView()
+    var timer: Timer?
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        let menu = NSMenu()
+        let content = NSMenuItem()
+        content.view = panel
+        menu.addItem(content)
+        menu.addItem(.separator())
+        let r = NSMenuItem(title: "Refresh now", action: #selector(refresh), keyEquivalent: "r")
+        r.target = self
+        menu.addItem(r)
+        menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        menu.delegate = self
+        item.menu = menu
+        redraw()
+        refresh()
+        timer = Timer(timeInterval: pollInterval, repeats: true) { [weak self] _ in self?.refresh() }
+        RunLoop.main.add(timer!, forMode: .common)   // keeps polling while the menu is open
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        redraw()
+        if Date().timeIntervalSince(lastRound) >= 5 { refresh() }
+    }
+
+    /// Each server is queried on its own thread, so a slow one does not hold the others back.
+    @objc func refresh() {
+        lastRound = Date()
+        for sv in servers where !busy.contains(sv.name) {
+            let name = sv.name
+            busy.insert(name)
+            DispatchQueue.global(qos: .utility).async {
+                let snapshot = fetch(name)
+                DispatchQueue.main.async { [self] in
+                    busy.remove(name)
+                    if let i = servers.firstIndex(where: { $0.name == name }) { servers[i].record(snapshot) }
+                    redraw()
+                    // Last answers, for checking the running copy from a shell.
+                    let log = "\(Date())\n" + servers.map(summary).joined(separator: "\n") + "\n"
+                    try? log.write(toFile: cacheDir + "/last", atomically: true, encoding: .utf8)
+                }
+            }
+        }
+    }
+
+    /// Menu bar: "GPU busy/total" over the hottest GPU temperature.
+    func redraw() {
+        let live = servers.filter { !$0.failed }.compactMap(\.last)
+        let gpus = live.flatMap(\.gpus)
+        let used = live.reduce(0) { n, s in n + s.gpus.filter { g in g.util >= 5 || s.procs.contains { $0.uuid == g.uuid } }.count }
+        let down = servers.filter(\.failed).count
+        let hot = servers.contains(where: \.hot)
+        let top = NSAttributedString(string: gpus.isEmpty ? "GPU –" : "GPU \(used)/\(gpus.count)",
+                                     attributes: [.font: mono(11, .semibold), .foregroundColor: NSColor.labelColor])
+        var second = gpus.map(\.temp).max().map { "max \(Int($0))°C" } ?? "–"
+        if down > 0 { second = "⚠︎\(down) down" }
+        let bottom = NSAttributedString(string: second, attributes: [.font: mono(9, .semibold),
+                                        .foregroundColor: hot ? NSColor.systemRed : down > 0 ? .systemOrange : .labelColor])
+        let width = ceil(max(top.size().width, bottom.size().width)) + 4
+        let img = NSImage(size: NSSize(width: width, height: 22), flipped: false) { _ in
+            top.draw(at: NSPoint(x: 2, y: 10))
+            bottom.draw(at: NSPoint(x: width - 2 - bottom.size().width, y: 0.5))
+            return true
+        }
+        img.isTemplate = false
+        item.button?.image = img
+        panel.update(servers)
+    }
+}
+
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let delegate = App()
+app.delegate = delegate
+app.run()

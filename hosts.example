@@ -1,0 +1,4 @@
+# One server per line: ssh alias (from ~/.ssh/config, key auth) and an optional hot limit in °C.
+# A server is marked hot when all of its GPUs are at or above the limit.
+gpu-server-1 75
+gpu-server-2
