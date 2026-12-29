@@ -251,6 +251,30 @@ final class Feed {
     }
 }
 
+// MARK: - Open in Terminal
+
+/// Opens a Terminal window running `ssh user@host`, with the user that ~/.ssh/config gives for the host.
+/// A .command file needs no Automation permission, unlike scripting Terminal.
+func openTerminal(_ host: String) {
+    // The name ends up in a shell script, so only the characters of a host name or alias are accepted.
+    let safe = { (s: String) in !s.isEmpty && !s.hasPrefix("-") && s.allSatisfy { $0.isLetter || $0.isNumber || "._-".contains($0) } }
+    guard safe(host) else { return }
+    let p = Process(), out = Pipe()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+    p.arguments = ["-G", host]   // prints the effective config without connecting
+    p.standardOutput = out
+    p.standardError = FileHandle.nullDevice
+    try? p.run()
+    let config = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    let user = config.split(separator: "\n").first { $0.hasPrefix("user ") }.map { String($0.dropFirst(5)) }
+    let target = user.flatMap { safe($0) ? "\($0)@\(host)" : nil } ?? host
+    let file = cacheDir + "/ssh-\(host).command"
+    let script = "#!/bin/zsh\nclear\necho 'ssh \(target)'\nexec /usr/bin/ssh \(target)\n"
+    guard (try? script.write(toFile: file, atomically: true, encoding: .utf8)) != nil else { return }
+    try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file)
+    NSWorkspace.shared.open(URL(fileURLWithPath: file))
+}
+
 // MARK: - Formatting
 
 func duration(_ seconds: Int) -> String {
@@ -273,7 +297,22 @@ func mono(_ size: CGFloat, _ weight: NSFont.Weight = .regular) -> NSFont { .mono
 final class PanelView: NSView {
     static let width: CGFloat = 450
     var servers: [Server] = []
+    private var buttons: [(rect: NSRect, host: String)] = []   // "Terminal" buttons, placed by layout
+    private var pressed: String?
     override var isFlipped: Bool { true }
+
+    private func button(at event: NSEvent) -> String? {
+        let point = convert(event.locationInWindow, from: nil)
+        return buttons.first { $0.rect.contains(point) }?.host
+    }
+    override func mouseDown(with event: NSEvent) { pressed = button(at: event); needsDisplay = true }
+    override func mouseUp(with event: NSEvent) {
+        let host = button(at: event)
+        defer { pressed = nil; needsDisplay = true }
+        guard let host, host == pressed else { return }
+        enclosingMenuItem?.menu?.cancelTracking()   // close the menu
+        openTerminal(host)
+    }
 
     func update(_ s: [Server]) {
         servers = s
@@ -286,6 +325,7 @@ final class PanelView: NSView {
     /// One pass for both measuring and drawing, so the two cannot disagree. Returns the height.
     private func layout(draw: Bool) -> CGFloat {
         var y: CGFloat = 6
+        buttons = []
         let x: CGFloat = 14, right = Self.width - 14
         func text(_ s: String, _ atX: CGFloat, _ color: NSColor = .labelColor, _ font: NSFont = mono(10), rightAligned: Bool = false) {
             guard draw else { return }
@@ -307,8 +347,17 @@ final class PanelView: NSView {
             let dot: NSColor = sv.failed ? .systemOrange : sv.hot ? .systemRed : sv.last == nil ? .tertiaryLabelColor : .systemGreen
             text("●", x, dot, mono(10))
             text(sv.name, x + 14, .labelColor, mono(12, .bold))
+            let button = NSRect(x: x + 68, y: y - 1, width: 70, height: 16)
+            buttons.append((button, sv.name))
+            if draw {
+                NSColor.labelColor.withAlphaComponent(pressed == sv.name ? 0.25 : 0.1).setFill()
+                NSBezierPath(roundedRect: button, xRadius: 4, yRadius: 4).fill()
+            }
+            y += 1
+            text("Terminal ↗", button.minX + 5, .labelColor, mono(10))
+            y -= 1
             if let cpu = sv.last?.cpu, !cpu.isEmpty {
-                text("CPU " + cpu.map { "\(Int($0.rounded()))°C" }.joined(separator: " "), x + 82,
+                text("CPU " + cpu.map { "\(Int($0.rounded()))°C" }.joined(separator: " "), x + 148,
                      sv.failed ? .tertiaryLabelColor : .labelColor, mono(10, .semibold))
             }
             if let a = sv.average {
@@ -411,7 +460,7 @@ func barImage(_ servers: [Server]) -> NSImage {
 }
 
 // MARK: - CLI test modes: `GpuLabBar --once` prints, `GpuLabBar --render file.png` draws the menu content,
-// `--render-bar file.png` the menu bar image (on light and dark)
+// `--render-bar file.png` the menu bar image (on light and dark), `--terminal host` presses the Terminal button
 
 try? FileManager.default.createDirectory(atPath: cacheDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
 
@@ -422,6 +471,10 @@ func summary(_ sv: Server) -> String {
 }
 
 let args = CommandLine.arguments
+if let i = args.firstIndex(of: "--terminal"), args.count > i + 1 {
+    openTerminal(args[i + 1])   // what the menu's button does
+    exit(0)
+}
 if args.contains("--once") || args.contains("--render") || args.contains("--render-bar") {
     var servers = loadServers()
     for i in servers.indices { servers[i].record(fetch(servers[i].name)) }
